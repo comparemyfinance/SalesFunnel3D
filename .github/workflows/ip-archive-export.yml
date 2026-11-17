@@ -1,0 +1,56 @@
+name: Private IP archive export
+on:
+  push:
+    branches: [ip-archive-export-20261117]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Capture and verify repository history
+        shell: bash
+        env:
+          ARCHIVE_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/ip-export"
+          out="$RUNNER_TEMP/ip-export"
+          repo="${REPOSITORY##*/}"
+          auth="$(printf 'x-access-token:%s' "$ARCHIVE_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          git -c "http.extraHeader=AUTHORIZATION: basic $auth" clone --mirror "https://github.com/$REPOSITORY.git" "$RUNNER_TEMP/archive.git"
+          cd "$RUNNER_TEMP/archive.git"
+          git update-ref -d refs/heads/ip-archive-export-20261117
+          git fsck --full --no-reflogs
+          git for-each-ref --format='%(objectname) %(refname)' | sort > "$out/REFS.txt"
+          git symbolic-ref HEAD > "$out/HEAD.txt"
+          git bundle create "$out/$repo.bundle" --all
+          git bundle verify "$out/$repo.bundle"
+          git clone --mirror "$out/$repo.bundle" "$RUNNER_TEMP/restore.git"
+          git -C "$RUNNER_TEMP/restore.git" fsck --full --no-reflogs
+          git -C "$RUNNER_TEMP/restore.git" for-each-ref --format='%(objectname) %(refname)' | sort > "$RUNNER_TEMP/restore-refs.txt"
+          diff -u "$out/REFS.txt" "$RUNNER_TEMP/restore-refs.txt"
+          git lfs ls-files --all > "$out/LFS-POINTERS.txt"
+          if test -s "$out/LFS-POINTERS.txt"; then
+            git -c "http.extraHeader=AUTHORIZATION: basic $auth" lfs fetch --all
+            tar -czf "$out/$repo-lfs.tar.gz" lfs/objects
+          fi
+          git log -1 --format='%H %cI' HEAD > "$out/DEFAULT-HEAD.txt"
+          printf '%s\n' "$REPOSITORY" > "$out/REPOSITORY.txt"
+          date -u +%FT%TZ > "$out/CAPTURE-UTC.txt"
+          cd "$out"
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS.txt"
+          mv "$RUNNER_TEMP/SHA256SUMS.txt" .
+      - name: Export private archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: private-ip-archive
+          path: ${{ runner.temp }}/ip-export/
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
